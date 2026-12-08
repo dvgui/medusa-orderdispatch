@@ -49,6 +49,11 @@ const optionFor = (id: unknown) => ORDERDISPATCH_FULFILLMENT_OPTIONS.find((optio
     }
   | undefined
 
+const MAX_RESEND_ATTEMPTS = 9
+
+const isDuplicateReference = (error: unknown): boolean =>
+  error instanceof OrderDispatchError && /already exists/i.test(error.message)
+
 class OrderDispatchFulfillmentService extends AbstractFulfillmentProviderService {
   static identifier = ORDERDISPATCH_IDENTIFIER
 
@@ -166,11 +171,11 @@ class OrderDispatchFulfillmentService extends AbstractFulfillmentProviderService
       const subSource = `${built.subSource}${optionFor(data.id)?.subSourceSuffix ?? ""}`
       const created = await this.#createOrAdopt(request, built.reference, subSource)
       this.logger_.info(
-        `[orderdispatch] pushed ${built.reference} (${subSource}) as ODM order ${created.orderNumber}`
+        `[orderdispatch] pushed ${created.reference} (${subSource}) as ODM order ${created.orderNumber}`
       )
       const pushed: OrderDispatchFulfillmentData = {
         odOrderNumber: created.orderNumber,
-        odReference: built.reference,
+        odReference: created.reference,
         odSubSource: subSource,
         odPushedAt: new Date().toISOString(),
         ...(created.adoptedAfter ? { odAdoptedAfter: created.adoptedAfter } : {}),
@@ -216,10 +221,10 @@ class OrderDispatchFulfillmentService extends AbstractFulfillmentProviderService
     request: CreateOrderRequest,
     reference: string,
     subSource: string
-  ): Promise<Readonly<{ orderNumber: string; adoptedAfter?: string }>> {
+  ): Promise<Readonly<{ orderNumber: string; reference: string; adoptedAfter?: string }>> {
     const { source } = this.options_
     try {
-      return { orderNumber: (await this.client_.createOrder(request, { source, subSource })).OrderNumber }
+      return { orderNumber: (await this.client_.createOrder(request, { source, subSource })).OrderNumber, reference }
     } catch (error) {
       if (!(error instanceof OrderDispatchError)) throw error
       let adopted: OpenOrder | undefined
@@ -234,12 +239,44 @@ class OrderDispatchFulfillmentService extends AbstractFulfillmentProviderService
         const reason = lookupError instanceof Error ? lookupError.message : String(lookupError)
         this.logger_.warn(`[orderdispatch] could not check ODM's open orders for ${reference}: ${reason}`)
       }
-      if (!adopted) throw error
-      this.logger_.warn(
-        `[orderdispatch] ODM answered "${error.message}" but holds open order ${adopted.NumOrderId} for ${reference}; adopting it`
-      )
-      return { orderNumber: String(adopted.NumOrderId), adoptedAfter: error.message }
+      if (adopted) {
+        this.logger_.warn(
+          `[orderdispatch] ODM answered "${error.message}" but holds open order ${adopted.NumOrderId} for ${reference}; adopting it`
+        )
+        return { orderNumber: String(adopted.NumOrderId), reference, adoptedAfter: error.message }
+      }
+      if (!isDuplicateReference(error)) throw error
+      return this.#createUnderResendReference(request, reference, subSource)
     }
+  }
+
+  /**
+   * ODM keeps a cancelled order's reference forever and refuses to reuse it,
+   * so a fulfillment cancelled and sent again (an order edited after it was
+   * pushed) goes out as "<reference>-2", "-3", …
+   */
+  async #createUnderResendReference(
+    request: CreateOrderRequest,
+    reference: string,
+    subSource: string
+  ): Promise<Readonly<{ orderNumber: string; reference: string }>> {
+    const { source } = this.options_
+    let lastError: unknown
+    for (let attempt = 2; attempt <= MAX_RESEND_ATTEMPTS; attempt++) {
+      const resendReference = `${reference}-${attempt}`
+      try {
+        const created = await this.client_.createOrder(
+          { ...request, ShippingDetails: { ...request.ShippingDetails, ReferenceNumber: resendReference } },
+          { source, subSource }
+        )
+        this.logger_.warn(`[orderdispatch] reference ${reference} is taken in ODM; sent as ${resendReference}`)
+        return { orderNumber: created.OrderNumber, reference: resendReference }
+      } catch (error) {
+        if (!isDuplicateReference(error)) throw error
+        lastError = error
+      }
+    }
+    throw lastError
   }
 
   /** ODM's rates for a country and weight, cached so checkout doesn't hammer ODM. */

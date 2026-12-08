@@ -148,6 +148,36 @@ describe("OrderDispatchFulfillmentService", () => {
     })
   })
 
+  describe("when the reference belongs to a cancelled ODM order", () => {
+    const taken = { IsSuccessfull: false, Error: "Order with Reference 1201 Already exists" }
+    const start = () =>
+      fetchSpy
+        .mockResolvedValueOnce(answer({ token: jwt }))
+        .mockResolvedValueOnce(answer([{ StockItemId: "si-1", Sku: "RETATRUTIDE-10MG" }]))
+        .mockResolvedValueOnce(answer(["Germany"]))
+        .mockResolvedValueOnce(answer(taken))
+        .mockResolvedValueOnce(answer([]))
+
+    it("sends the re-send under the next free reference and stores it", async () => {
+      start()
+        .mockResolvedValueOnce(answer({ IsSuccessfull: false, Error: "Order with Reference 1201-2 Already exists" }))
+        .mockResolvedValueOnce(answer({ IsSuccessfull: true, OrderNumber: "9100" }))
+
+      const result = await make().createFulfillment({ id: "od-intl" }, items, order, { metadata: {} } as never)
+
+      expect(result.data).toMatchObject({ odOrderNumber: "9100", odReference: "1201-3" })
+      const body = JSON.parse(String((fetchSpy.mock.calls[6] as [URL, RequestInit])[1].body))
+      expect(body.ShippingDetails.ReferenceNumber).toBe("1201-3")
+    })
+
+    it("does not retry other ODM errors", async () => {
+      start().mockResolvedValueOnce(answer({ IsSuccessfull: false, Error: "Stock item not found" }))
+      await expect(make().createFulfillment({ id: "od-intl" }, items, order, { metadata: {} } as never)).rejects.toThrow(
+        "Stock item not found"
+      )
+    })
+  })
+
   it("does not push twice when the fulfillment already has an ODM order", async () => {
     const data = { odOrderNumber: "9001", odReference: "1201" }
     const result = await make().createFulfillment(data, items, order, {} as never)
