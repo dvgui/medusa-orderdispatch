@@ -20,7 +20,7 @@ describe("planShipments", () => {
   it("plans the dispatched fulfillments and leaves the rest for the next run", () => {
     const planned = planShipments(
       [
-        { id: "ful_1", data: { odReference: "1201", odOrderNumber: "9001" }, order: { id: "order_1" }, items: [{ line_item_id: "li_1", quantity: 2 }] },
+        { id: "ful_1", data: { odReference: "1201", odOrderNumber: "1" }, order: { id: "order_1" }, items: [{ line_item_id: "li_1", quantity: 2 }] },
         { id: "ful_2", data: { odReference: "1299" }, order: { id: "order_2" } },
         { id: "ful_3", data: {}, order: { id: "order_3" } },
         { id: "ful_4", data: { odReference: "1202" }, order: null },
@@ -38,7 +38,23 @@ describe("planShipments", () => {
       tracking_url: "https://www.royalmail.com/track-your-item#/tracking-results/TT123456789GB",
     })
     // Existing data is kept: updateFulfillment replaces `data` as a whole.
-    expect(input.data).toMatchObject({ odOrderNumber: "9001", odCourier: "Royal Mail", odTrackingNumber: "TT123456789GB" })
+    expect(input.data).toMatchObject({ odOrderNumber: "1", odCourier: "Royal Mail", odTrackingNumber: "TT123456789GB" })
+  })
+
+  it("does not take a cancelled ODM order for its re-sent replacement", () => {
+    // 3320038 was cancelled in ODM and still shows as processed under 6684;
+    // the re-sent fulfillment is ODM order 3320999, not yet dispatched.
+    const cancelled = indexProcessedOrders([
+      { NumOrderId: 3320038, ReferenceNum: "6684", ProcessedDateTime: "2026-12-08T11:48:36", ServiceName: null, TrackingNumber: null },
+    ])
+    const resent = { id: "ful_2", data: { odReference: "6684", odOrderNumber: "3320999" }, order: { id: "order_1" } }
+    expect(planShipments([resent], cancelled)).toEqual([])
+
+    const dispatched = indexProcessedOrders([
+      { NumOrderId: 3320038, ReferenceNum: "6684", ProcessedDateTime: "2026-12-08T11:48:36", ServiceName: null, TrackingNumber: null },
+      { NumOrderId: 3320999, ReferenceNum: "6684", ProcessedDateTime: "2026-12-09T09:00:00", ServiceName: "OBA Royal Mail Tracked 24", TrackingNumber: "TT1GB" },
+    ])
+    expect(planShipments([resent], dispatched)).toHaveLength(1)
   })
 
   it("reads BigNumber quantities as Medusa's query returns them", () => {
